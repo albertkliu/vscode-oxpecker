@@ -32,7 +32,7 @@ function scanRhinoPythonEnvironments(): string[] {
                     detectedEnvs.push(fullItemPath);
                 }
             }
-        } catch {}
+        } catch { }
     }
 
     detectedEnvs.sort((a, b) => {
@@ -184,13 +184,23 @@ async function runCodeInRhino(code: string, fileName: string, isSelection: boole
             }, 120000);
 
             outputChannel.appendLine(`[Rhino 输出]:`);
-            if (result?.content && Array.isArray(result.content)) {
+
+            // 优先解析 Rhino MCP 返回的 stdout 和 stderr 对象
+            if (result && typeof result === 'object' && ('stdout' in result || 'stderr' in result)) {
+                if (result.stdout) {
+                    outputChannel.append(result.stdout);
+                }
+                if (result.stderr) {
+                    outputChannel.appendLine(`[错误输出]:\n${result.stderr}`);
+                }
+            } else if (result?.content && Array.isArray(result.content)) {
                 for (const item of result.content) {
                     if (item.type === 'text') outputChannel.appendLine(item.text);
                 }
             } else if (typeof result === 'string') {
                 outputChannel.appendLine(result);
             } else if (result) {
+                // 如果是其他复杂对象，不转义中文输出
                 outputChannel.appendLine(JSON.stringify(result, null, 2));
             }
 
