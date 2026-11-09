@@ -185,23 +185,51 @@ async function runCodeInRhino(code: string, fileName: string, isSelection: boole
 
             outputChannel.appendLine(`[Rhino 输出]:`);
 
-            // 优先解析 Rhino MCP 返回的 stdout 和 stderr 对象
-            if (result && typeof result === 'object' && ('stdout' in result || 'stderr' in result)) {
-                if (result.stdout) {
-                    outputChannel.append(result.stdout);
+            // 辅助解析函数：尝试解析 JSON 字符串中的 stdout / stderr
+            function printMcpPayload(payload: any) {
+                if (!payload) return;
+
+                // 如果是 string，尝试解析是否为 JSON
+                if (typeof payload === 'string') {
+                    const trimmed = payload.trim();
+                    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+                        try {
+                            const parsed = JSON.parse(trimmed);
+                            if ('stdout' in parsed || 'stderr' in parsed) {
+                                printMcpPayload(parsed);
+                                return;
+                            }
+                        } catch { }
+                    }
+                    outputChannel.appendLine(payload);
+                    return;
                 }
-                if (result.stderr) {
-                    outputChannel.appendLine(`[错误输出]:\n${result.stderr}`);
+
+                // 如果是对象且包含 stdout / stderr
+                if (typeof payload === 'object') {
+                    if ('stdout' in payload && payload.stdout) {
+                        outputChannel.append(payload.stdout);
+                    }
+                    if ('stderr' in payload && payload.stderr) {
+                        outputChannel.appendLine(`[错误输出]:\n${payload.stderr}`);
+                    }
+                    if (!('stdout' in payload) && !('stderr' in payload)) {
+                        outputChannel.appendLine(JSON.stringify(payload, null, 2));
+                    }
                 }
-            } else if (result?.content && Array.isArray(result.content)) {
+            }
+
+            // 处理 MCP 标准返回结构
+            if (result?.content && Array.isArray(result.content)) {
                 for (const item of result.content) {
-                    if (item.type === 'text') outputChannel.appendLine(item.text);
+                    if (item.type === 'text' && item.text) {
+                        printMcpPayload(item.text);
+                    } else if (item.text) {
+                        outputChannel.appendLine(item.text);
+                    }
                 }
-            } else if (typeof result === 'string') {
-                outputChannel.appendLine(result);
-            } else if (result) {
-                // 如果是其他复杂对象，不转义中文输出
-                outputChannel.appendLine(JSON.stringify(result, null, 2));
+            } else {
+                printMcpPayload(result);
             }
 
             vscode.window.showInformationMessage(`Oxpecker: 执行完成`);
@@ -252,26 +280,30 @@ export function activate(context: vscode.ExtensionContext) {
 
     // 命令 1: 运行代码/选区 (Ctrl+R / Cmd+R)
     const runCommand = vscode.commands.registerCommand('oxpecker.run', async () => {
-        const editor = vscode.window.activeTextEditor;
-        if (!editor) {
-            vscode.window.showErrorMessage('没有打开的代码文件！');
+        let editor = vscode.window.activeTextEditor;
+
+        // 检查当前 editor 是否是真正的代码文件
+        const isCodeEditor = (ed: vscode.TextEditor | undefined) => {
+            if (!ed) return false;
+            const doc = ed.document;
+            if (doc.uri.scheme === 'output' || doc.fileName.includes('extension-output')) return false;
+            return doc.languageId === 'python' || doc.languageId === 'csharp';
+        };
+
+        // 如果当前聚焦的不是代码（例如正聚焦在日志输出面板），自动从可见编辑器中寻找最近的代码文件
+        if (!isCodeEditor(editor)) {
+            const fallbackEditor = vscode.window.visibleTextEditors.find(ed => isCodeEditor(ed));
+            if (fallbackEditor) {
+                editor = fallbackEditor;
+            }
+        }
+
+        if (!editor || !isCodeEditor(editor)) {
+            vscode.window.showWarningMessage('请先在工作区打开一个 Python (.py) 或 C# (.cs) 代码文件！');
             return;
         }
 
         const document = editor.document;
-
-        // 拦截非代码文件和日志窗口
-        if (document.uri.scheme === 'output' || document.fileName.includes('extension-output')) {
-            vscode.window.showWarningMessage('当前位于日志窗口，请点击切换到代码编辑器再运行！');
-            return;
-        }
-
-        const langId = document.languageId;
-        if (langId !== 'python' && langId !== 'csharp') {
-            vscode.window.showWarningMessage(`仅支持 Python 或 C# 文件，当前为 [${langId}]`);
-            return;
-        }
-
         const selection = editor.selection;
         const isSelection = !selection.isEmpty;
         const code = isSelection ? document.getText(selection) : document.getText();
