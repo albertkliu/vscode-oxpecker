@@ -14,7 +14,7 @@ let currentActivePort: number = 10500;
 let currentRhinoEnvPath: string | undefined = undefined;
 
 // ==========================================
-// 1. Python 环境探测与配置 
+// 1. Python 环境探测与配置 (Win / macOS)
 // ==========================================
 
 function scanRhinoPythonEnvironments(): string[] {
@@ -44,7 +44,7 @@ function scanRhinoPythonEnvironments(): string[] {
         const verB = versionMatchB ? parseInt(versionMatchB[1], 10) : 0;
 
         if (verA !== verB) {
-            return verB - verA; 
+            return verB - verA;
         }
 
         const rhMatchA = nameA.match(/rh(\d+)/);
@@ -53,7 +53,7 @@ function scanRhinoPythonEnvironments(): string[] {
         const rhB = rhMatchB ? parseInt(rhMatchB[1], 10) : 0;
 
         if (rhA !== rhB) {
-            return rhB - rhA; 
+            return rhB - rhA;
         }
 
         return b.localeCompare(a);
@@ -62,13 +62,50 @@ function scanRhinoPythonEnvironments(): string[] {
     return detectedEnvs;
 }
 
+function getPythonExecutable(envPath: string): string | undefined {
+    const candidates = process.platform === 'win32'
+        ? [path.join(envPath, 'python.exe')]
+        : [
+            path.join(envPath, 'bin', 'python3'),
+            path.join(envPath, 'bin', 'python')
+        ];
+
+    return candidates.find(p => fs.existsSync(p));
+}
+
+function resolveEnvRootFromPythonPath(pythonPath: string): string {
+    const parentDir = path.dirname(pythonPath);
+    // macOS 下解释器位于 <envPath>/bin/python(3)，需要再向上一级
+    if (process.platform !== 'win32' && path.basename(parentDir) === 'bin') {
+        return path.dirname(parentDir);
+    }
+    return parentDir;
+}
+
 function getRhinoPythonLibPaths(envPath: string): string[] {
-    return [
+    const paths = [
         envPath,
-        path.join(envPath, 'Lib', 'site-packages'),
         path.join(envPath, 'site-rhinopython'),
         path.join(envPath, 'site-interop')
-    ].filter(p => fs.existsSync(p));
+    ];
+
+    if (process.platform === 'win32') {
+        paths.push(path.join(envPath, 'Lib', 'site-packages'));
+    } else {
+        // macOS 下通常为 lib/python3.x/site-packages
+        const macLibDir = path.join(envPath, 'lib');
+        if (fs.existsSync(macLibDir)) {
+            try {
+                for (const entry of fs.readdirSync(macLibDir)) {
+                    if (entry.startsWith('python')) {
+                        paths.push(path.join(macLibDir, entry, 'site-packages'));
+                    }
+                }
+            } catch { }
+        }
+    }
+
+    return paths.filter(p => fs.existsSync(p));
 }
 
 function isRhinoModeEnabled(): boolean {
@@ -77,11 +114,8 @@ function isRhinoModeEnabled(): boolean {
 }
 
 async function syncToPythonExtension(envPath: string, enable: boolean) {
-    const pythonExe = process.platform === 'win32'
-        ? path.join(envPath, 'python.exe')
-        : path.join(envPath, 'bin', 'python');
-
-    if (!fs.existsSync(pythonExe)) return;
+    const pythonExe = getPythonExecutable(envPath);
+    if (!pythonExe) return;
 
     const hasWorkspace = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0;
     const targetConfig = hasWorkspace ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
@@ -109,22 +143,21 @@ async function syncToPythonExtension(envPath: string, enable: boolean) {
 // 2. 自动化安装与卸载语法库
 // ==========================================
 
+function checkPackageInstalled(pythonExe: string, packageName: string): Promise<boolean> {
+    return new Promise((resolve) => {
+        cp.execFile(pythonExe, ['-m', 'pip', 'show', packageName], (error) => {
+            resolve(!error);
+        });
+    });
+}
+
 async function ensureRhinoStubs() {
     if (!currentRhinoEnvPath) return;
     const envPath = currentRhinoEnvPath;
-    const pythonExe = process.platform === 'win32'
-        ? path.join(envPath, 'python.exe')
-        : path.join(envPath, 'bin', 'python');
+    const pythonExe = getPythonExecutable(envPath);
+    if (!pythonExe) return;
 
-    if (!fs.existsSync(pythonExe)) return;
-
-    const sitePackages = path.join(envPath, 'Lib', 'site-packages');
-    let hasStubs = false;
-    if (fs.existsSync(sitePackages)) {
-        const dirs = fs.readdirSync(sitePackages);
-        hasStubs = dirs.some(dir => dir.toLowerCase().includes('rhino_stubs'));
-    }
-
+    const hasStubs = await checkPackageInstalled(pythonExe, 'Rhino-stubs');
     if (hasStubs) {
         outputChannel.appendLine(`[Oxpecker] 语法存根库已存在，跳过安装 (${path.basename(envPath)})`);
         return;
@@ -145,10 +178,10 @@ async function ensureRhinoStubs() {
             cancellable: false
         }, async () => {
             return new Promise<void>((resolve) => {
-                const cmd = `"${pythonExe}" -m pip install Rhino-stubs Grasshopper-stubs`;
-                outputChannel.appendLine(`[Oxpecker] 执行命令: ${cmd}`);
+                const args = ['-m', 'pip', 'install', 'Rhino-stubs', 'Grasshopper-stubs'];
+                outputChannel.appendLine(`[Oxpecker] 执行命令: "${pythonExe}" ${args.join(' ')}`);
 
-                cp.exec(cmd, (error: any, stdout: string, stderr: string) => {
+                cp.execFile(pythonExe, args, (error, stdout, stderr) => {
                     if (error) {
                         outputChannel.appendLine(`[Oxpecker] ❌ 安装失败! 错误信息:\n${stderr || error.message}`);
                         vscode.window.showErrorMessage('语法库安装失败，请查看 Oxpecker 输出面板。');
@@ -171,7 +204,11 @@ async function uninstallRhinoStubs() {
         return;
     }
     const envPath = currentRhinoEnvPath;
-    const pythonExe = process.platform === 'win32' ? path.join(envPath, 'python.exe') : path.join(envPath, 'bin', 'python');
+    const pythonExe = getPythonExecutable(envPath);
+    if (!pythonExe) {
+        vscode.window.showErrorMessage(`未找到 Python 可执行文件: ${envPath}`);
+        return;
+    }
 
     const selection = await vscode.window.showWarningMessage(
         `确定要从 ${path.basename(envPath)} 环境卸载 Rhino 语法补全库吗？这会导致代码高亮失效。`,
@@ -179,15 +216,16 @@ async function uninstallRhinoStubs() {
     );
 
     if (selection === '确认卸载') {
-        vscode.window.withProgress({
+        await vscode.window.withProgress({
             location: vscode.ProgressLocation.Notification,
             title: `Oxpecker: 正在卸载 ${path.basename(envPath)} 的语法库...`,
+            cancellable: false
         }, async () => {
             return new Promise<void>((resolve) => {
-                const cmd = `"${pythonExe}" -m pip uninstall Rhino-stubs Grasshopper-stubs -y`;
-                cp.exec(cmd, (error, stdout) => {
+                const args = ['-m', 'pip', 'uninstall', 'Rhino-stubs', 'Grasshopper-stubs', '-y'];
+                cp.execFile(pythonExe, args, (error, stdout, stderr) => {
                     if (error) {
-                        outputChannel.appendLine(`[Oxpecker] 卸载失败: ${error?.message}`);
+                        outputChannel.appendLine(`[Oxpecker] 卸载失败: ${stderr || error.message}`);
                         vscode.window.showErrorMessage('卸载失败，详情请看输出面板。');
                     } else {
                         outputChannel.appendLine(`[Oxpecker] 卸载成功:\n${stdout}`);
@@ -208,10 +246,10 @@ function getMcpServerUrl(port: number = currentActivePort): string {
     return `http://127.0.0.1:${port}/`;
 }
 
-async function scanAvailableRhinoPorts(startPort = 10500, endPort = 10510): Promise<{port: number, tools: number}[]> {
-    const activeInstances: {port: number, tools: number}[] = [];
+async function scanAvailableRhinoPorts(startPort = 10500, endPort = 10510): Promise<{ port: number, tools: number }[]> {
+    const activeInstances: { port: number, tools: number }[] = [];
     const promises = [];
-    
+
     for (let p = startPort; p <= endPort; p++) {
         promises.push((async () => {
             const controller = new AbortController();
@@ -229,14 +267,14 @@ async function scanAvailableRhinoPorts(startPort = 10500, endPort = 10510): Prom
                         activeInstances.push({ port: p, tools: data.result.tools.length });
                     }
                 }
-            } catch (err) {
+            } catch {
                 // Ignore timeout/connection refused
             } finally {
                 clearTimeout(timeoutId);
             }
         })());
     }
-    
+
     await Promise.all(promises);
     return activeInstances.sort((a, b) => a.port - b.port);
 }
@@ -304,15 +342,8 @@ async function runCodeInRhino(code: string, fileName: string, isSelection: boole
         const fileDir = path.dirname(fileName).replace(/\\/g, '/');
         const filePath = fileName.replace(/\\/g, '/');
 
-        const safeBootstrap = [
-            `import os, sys`,
-            `__file__ = r"""${filePath}"""`,
-            `try: os.chdir(r"""${fileDir}""")`,
-            `except Exception: pass`,
-            `if r"""${fileDir}""" not in sys.path: sys.path.insert(0, r"""${fileDir}""")`,
-            ``
-        ].join('\n');
-
+        // 压缩为单行，避免报错行号大幅偏移，并用 JSON.stringify 安全转义路径
+        const safeBootstrap = `import os, sys; __file__ = ${JSON.stringify(filePath)}; _ox_dir = ${JSON.stringify(fileDir)}; os.path.isdir(_ox_dir) and os.chdir(_ox_dir); (_ox_dir not in sys.path) and sys.path.insert(0, _ox_dir)`;
         payload = safeBootstrap + '\n' + code;
     }
 
@@ -329,10 +360,10 @@ async function runCodeInRhino(code: string, fileName: string, isSelection: boole
 
             outputChannel.appendLine(`[Rhino 输出]:`);
 
-            function printMcpPayload(payload: any) {
-                if (!payload) return;
-                if (typeof payload === 'string') {
-                    const trimmed = payload.trim();
+            function printMcpPayload(payloadData: any) {
+                if (!payloadData) return;
+                if (typeof payloadData === 'string') {
+                    const trimmed = payloadData.trim();
                     if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
                         try {
                             const parsed = JSON.parse(trimmed);
@@ -342,21 +373,21 @@ async function runCodeInRhino(code: string, fileName: string, isSelection: boole
                             }
                         } catch { }
                     }
-                    outputChannel.appendLine(payload);
+                    outputChannel.appendLine(payloadData);
                     return;
                 }
-                if (typeof payload === 'object') {
-                    if ('isError' in payload && payload.isError) {
+                if (typeof payloadData === 'object') {
+                    if ('isError' in payloadData && payloadData.isError) {
                         outputChannel.appendLine(`[MCP 错误]: 工具调用失败`);
                     }
-                    if ('stdout' in payload && payload.stdout) {
-                        outputChannel.append(payload.stdout);
+                    if ('stdout' in payloadData && payloadData.stdout) {
+                        outputChannel.append(payloadData.stdout);
                     }
-                    if ('stderr' in payload && payload.stderr) {
-                        outputChannel.appendLine(`[错误输出]:\n${payload.stderr}`);
+                    if ('stderr' in payloadData && payloadData.stderr) {
+                        outputChannel.appendLine(`[错误输出]:\n${payloadData.stderr}`);
                     }
-                    if (!('stdout' in payload) && !('stderr' in payload)) {
-                        outputChannel.appendLine(JSON.stringify(payload, null, 2));
+                    if (!('stdout' in payloadData) && !('stderr' in payloadData)) {
+                        outputChannel.appendLine(JSON.stringify(payloadData, null, 2));
                     }
                 }
             }
@@ -388,7 +419,7 @@ function updateStatusBar(isConnected: boolean) {
     const isEnabled = isRhinoModeEnabled();
 
     if (isEnabled) {
-        let envName = currentRhinoEnvPath ? path.basename(currentRhinoEnvPath) : '未知';
+        const envName = currentRhinoEnvPath ? path.basename(currentRhinoEnvPath) : '未知';
         statusBarItem.text = `$(rocket) Oxpecker [${envName} | :${currentActivePort} ${isConnected ? '连' : '断'}]`;
         statusBarItem.tooltip = `Rhino 模式: 已开启\n当前环境: ${envName}\nMCP 端口: ${currentActivePort} (${isConnected ? '正常' : '异常'})\n点击打开控制面板`;
         statusBarItem.backgroundColor = isConnected ? undefined : new vscode.ThemeColor('statusBarItem.warningBackground');
@@ -414,14 +445,14 @@ export function activate(context: vscode.ExtensionContext) {
     // 初始状态恢复
     const isEnabled = isRhinoModeEnabled();
     updateStatusBar(false);
-    
+
     if (isEnabled) {
         const envs = scanRhinoPythonEnvironments();
         if (envs.length > 0) {
             // 尝试从工作区设置恢复最后一次的环境
             const currentPythonPath = vscode.workspace.getConfiguration('python').get<string>('defaultInterpreterPath');
             if (currentPythonPath && currentPythonPath.includes('.rhinocode')) {
-                currentRhinoEnvPath = path.dirname(currentPythonPath);
+                currentRhinoEnvPath = resolveEnvRootFromPythonPath(currentPythonPath);
             } else {
                 currentRhinoEnvPath = envs[0];
             }
@@ -469,17 +500,17 @@ export function activate(context: vscode.ExtensionContext) {
     });
 
     const showMenuCommand = vscode.commands.registerCommand('oxpecker.showMenu', async () => {
-        const isEnabled = isRhinoModeEnabled();
-        let currentEnvName = currentRhinoEnvPath ? path.basename(currentRhinoEnvPath) : '未知';
+        const isEnabledNow = isRhinoModeEnabled();
+        const currentEnvName = currentRhinoEnvPath ? path.basename(currentRhinoEnvPath) : '未知';
 
         const items: vscode.QuickPickItem[] = [
             {
-                label: isEnabled ? '$(stop-circle) 关闭 Rhino 模式' : '$(play-circle) 开启 Rhino 模式',
-                description: isEnabled ? `当前环境: ${currentEnvName} (点击关闭)` : '扫描环境并注入',
+                label: isEnabledNow ? '$(stop-circle) 关闭 Rhino 模式' : '$(play-circle) 开启 Rhino 模式',
+                description: isEnabledNow ? `当前环境: ${currentEnvName} (点击关闭)` : '扫描环境并注入',
             }
         ];
 
-        if (isEnabled) {
+        if (isEnabledNow) {
             items.push(
                 {
                     label: '$(versions) 切换 Rhino 环境版本',
@@ -492,6 +523,11 @@ export function activate(context: vscode.ExtensionContext) {
                     detail: '自动扫描后台所有正在运行的 Rhino 实例，切换代码发送目标'
                 },
                 {
+                    label: '$(plug) 手动输入 Rhino 端口',
+                    description: `当前端口: ${currentActivePort}`,
+                    detail: '若在 Rhino 中通过 MCPStart 设置了 10500-10510 之外的端口，请在此输入'
+                },
+                {
                     label: '$(trash) 卸载 Rhino 语法补全库',
                     description: `清除 ${currentEnvName} 下的 Rhino-stubs`,
                     detail: '清理环境或重装补全库'
@@ -501,7 +537,7 @@ export function activate(context: vscode.ExtensionContext) {
 
         items.push({
             label: '$(lightbulb) 帮助：如何在 Rhino 中连接 Oxpecker？',
-            description: '查看 MCP 启动指南'
+            description: '查看 MCP 启动与端口查询指南'
         });
 
         const selected = await vscode.window.showQuickPick(items, { placeHolder: 'Oxpecker 控制面板' });
@@ -514,7 +550,7 @@ export function activate(context: vscode.ExtensionContext) {
                 vscode.window.showErrorMessage('未能在本机探测到任何 Rhino Python 环境！');
                 return;
             }
-            
+
             let chosenEnv = envs[0];
             if (envs.length > 1) {
                 const envItems = envs.map(e => ({ label: path.basename(e), description: e, envPath: e }));
@@ -524,16 +560,20 @@ export function activate(context: vscode.ExtensionContext) {
             }
 
             currentRhinoEnvPath = chosenEnv;
-            const targetConfig = (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+            const targetConfig = (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0)
+                ? vscode.ConfigurationTarget.Workspace
+                : vscode.ConfigurationTarget.Global;
             await vscode.workspace.getConfiguration('oxpecker').update('enableRhinoMode', true, targetConfig);
-            
+
             await syncToPythonExtension(chosenEnv, true);
             ensureRhinoStubs();
             await checkRhinoConnection();
-        } 
-        
+        }
+
         else if (selected.label.includes('关闭 Rhino 模式')) {
-            const targetConfig = (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0) ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+            const targetConfig = (vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0)
+                ? vscode.ConfigurationTarget.Workspace
+                : vscode.ConfigurationTarget.Global;
             await vscode.workspace.getConfiguration('oxpecker').update('enableRhinoMode', false, targetConfig);
             if (currentRhinoEnvPath) {
                 await syncToPythonExtension(currentRhinoEnvPath, false);
@@ -541,14 +581,14 @@ export function activate(context: vscode.ExtensionContext) {
             currentRhinoEnvPath = undefined;
             updateStatusBar(false);
         }
-        
+
         // 2. 切换环境逻辑
         else if (selected.label.includes('切换 Rhino 环境版本')) {
             const envs = scanRhinoPythonEnvironments();
-            const envItems = envs.map(e => ({ 
-                label: path.basename(e), 
-                description: e === currentRhinoEnvPath ? '(当前激活)' : '', 
-                envPath: e 
+            const envItems = envs.map(e => ({
+                label: path.basename(e),
+                description: e === currentRhinoEnvPath ? '(当前激活)' : '',
+                envPath: e
             }));
             const selEnv = await vscode.window.showQuickPick(envItems, { placeHolder: '请选择新的 Rhino 环境：' });
             if (selEnv && selEnv.envPath !== currentRhinoEnvPath) {
@@ -557,7 +597,7 @@ export function activate(context: vscode.ExtensionContext) {
                 await syncToPythonExtension(currentRhinoEnvPath, true);
                 vscode.window.showInformationMessage(`✅ 工作区环境已切换为: ${path.basename(currentRhinoEnvPath)}`);
                 ensureRhinoStubs();
-                updateStatusBar(true); // 刷新状态栏文字
+                await checkRhinoConnection();
             }
         }
 
@@ -565,9 +605,9 @@ export function activate(context: vscode.ExtensionContext) {
         else if (selected.label.includes('扫描并选择 Rhino 窗口')) {
             vscode.window.showInformationMessage('正在扫描后台 Rhino 实例...');
             const instances = await scanAvailableRhinoPorts();
-            
+
             if (instances.length === 0) {
-                vscode.window.showWarningMessage('未扫描到任何活跃的 Rhino 实例 (检测段: 10500-10510)。');
+                vscode.window.showWarningMessage('未扫描到任何活跃的 Rhino 实例 (检测段: 10500-10510)。如使用了其他端口，请点击“手动输入 Rhino 端口”。');
                 return;
             }
 
@@ -578,8 +618,8 @@ export function activate(context: vscode.ExtensionContext) {
                 port: inst.port
             }));
 
-            const selectedPort = await vscode.window.showQuickPick(portItems, { 
-                placeHolder: `扫描到 ${instances.length} 个 Rhino 实例，请选择代码发送目标：` 
+            const selectedPort = await vscode.window.showQuickPick(portItems, {
+                placeHolder: `扫描到 ${instances.length} 个 Rhino 实例，请选择代码发送目标：`
             });
 
             if (selectedPort) {
@@ -590,21 +630,46 @@ export function activate(context: vscode.ExtensionContext) {
                 }
             }
         }
-        
-        // 4. 卸载逻辑
-        else if (selected.label.includes('卸载 Rhino 语法补全库')) {
-            uninstallRhinoStubs();
+
+        // 4. 手动输入端口逻辑
+        else if (selected.label.includes('手动输入 Rhino 端口')) {
+            const input = await vscode.window.showInputBox({
+                prompt: '请输入 Rhino 中 MCPStatus 显示的通信端口号',
+                value: String(currentActivePort),
+                validateInput: (val) => {
+                    const port = Number(val);
+                    return Number.isInteger(port) && port > 0 && port <= 65535
+                        ? null
+                        : '请输入有效的端口号 (1 - 65535)';
+                }
+            });
+
+            if (input) {
+                currentActivePort = Number(input);
+                const ok = await checkRhinoConnection();
+                if (ok) {
+                    vscode.window.showInformationMessage(`✅ 代码发送目标已切换为 Rhino (端口 ${currentActivePort})`);
+                } else {
+                    vscode.window.showWarningMessage(`无法连接到端口 :${currentActivePort}，请先在 Rhino 中输入 MCPStatus 确认服务是否启动。`);
+                }
+            }
         }
 
-        // 5. 帮助逻辑
+        // 5. 卸载逻辑
+        else if (selected.label.includes('卸载 Rhino 语法补全库')) {
+            await uninstallRhinoStubs();
+        }
+
+        // 6. 帮助逻辑（保留弹窗）
         else if (selected.label.includes('帮助')) {
-            const helpText = "如何在 Rhino 8/9 中开启连接：\n\n" +
-                             "1. 打开 Rhino。\n" +
-                             "2. 在命令栏输入你的 MCP 启动指令 (例如: MCPStatus)。\n" +
-                             "3. 确保 Rhino 命令栏提示 [MCP server running on http://localhost:10500/]。\n" +
-                             "4. 回到 VS Code，在 Oxpecker 菜单点击“扫描并选择 Rhino 窗口”。\n" +
-                             "5. 选中文本后按 Ctrl+R / Cmd+R 即可一键发送代码！";
-            
+            const helpText =
+                "如何在 Rhino 8/9 中开启连接：\n\n" +
+                "1. 打开 Rhino。\n" +
+                "2. 在命令栏输入 MCPStart 启动服务，并按提示设定通信端口（建议 10500-10510，默认 10500）。\n" +
+                "3. 如需查询当前通信端口与运行状态，可在命令栏输入 MCPStatus。\n" +
+                "4. 回到 VS Code，在 Oxpecker 菜单点击“扫描并选择 Rhino 窗口”（或“手动输入 Rhino 端口”）进行连接。\n" +
+                "5. 选中文本或打开脚本后，按 Ctrl+R / Cmd+R 即可一键发送代码！";
+
             vscode.window.showInformationMessage(helpText, { modal: true }, "明白了");
         }
     });
